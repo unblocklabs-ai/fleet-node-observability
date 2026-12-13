@@ -1,3 +1,7 @@
+import { realpathSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { detectInstalledRuntime, isFileOrLink, probeOodaStatus, oodaDbPath, oodaSocketPath, parseOodaDurationMs } from './ooda.js';
 import { join } from 'node:path';
 import type { RuntimeContext } from './config.js';
 import { runtimeEnv } from './config.js';
@@ -121,15 +125,69 @@ export function renderCron(node: string, jobs: readonly ObjectValue[], now = Dat
   return output;
 }
 
+export function readOodaCronJobs(dbPath: string): ObjectValue[] {
+  if (!isFileOrLink(dbPath)) throw new CronError('command_failed');
+  const db = new DatabaseSync(realpathSync(dbPath), { readOnly: true, timeout: 2000 });
+  try {
+    db.exec('BEGIN');
+    const jobs = db.prepare(`SELECT id, name, enabled, schedule_kind, schedule_expr, timezone,
+      last_run_at, next_run_at, last_status FROM cron_jobs LIMIT 10000`).all();
+    const runs = db.prepare(`SELECT started_at, ended_at, status FROM cron_runs
+      WHERE job_id = ? ORDER BY started_at DESC LIMIT 10000`);
+    return jobs.map(row => {
+      let latest, running, finished;
+      let consecutiveErrors = 0;
+      for (const run of runs.iterate(row.id!)) {
+        latest ??= run;
+        if (run.ended_at === null) {
+          if (!finished && run.status === 'running') running ??= run;
+          continue;
+        }
+        finished ??= run;
+        if (run.status === 'error' || run.status === 'failed' || run.status === 'timeout') consecutiveErrors++;
+        else break;
+      }
+      const start = finished?.started_at;
+      const end = finished?.ended_at;
+      const expr = row.schedule_expr;
+      return {
+        id: row.id, name: row.name, enabled: Boolean(row.enabled),
+        schedule: { kind: row.schedule_kind, tz: row.timezone, expr, at: expr,
+          everyMs: typeof expr === 'string' ? parseOodaDurationMs(expr) : undefined },
+        state: {
+          lastRunStatus: row.last_status || finished?.status || 'never',
+          lastRunAtMs: row.last_run_at ?? latest?.started_at,
+          nextRunAtMs: row.next_run_at, runningAtMs: running?.started_at,
+          lastDurationMs: finite(start) && finite(end) && end >= start ? end - start : undefined,
+          consecutiveErrors,
+        },
+      };
+    });
+  } finally { db.close(); }
+}
+
+async function cronJobs({ settings }: RuntimeContext): Promise<ObjectValue[]> {
+  const db = oodaDbPath(settings);
+  const options = { timeoutMs: 20_000, maxBytes: 4 * 1024 * 1024, cwd: settings.nodeHome, env: runtimeEnv(settings) };
+  const installed = detectInstalledRuntime(settings);
+  const preferOoda = installed === 'ooda' || (installed === null && Boolean(await probeOodaStatus(oodaSocketPath(settings))));
+  if (!preferOoda) {
+    try {
+      const result = await runCommand(settings.openclawBin, ['cron', 'list', '--all', '--json'], options);
+      return parseJobs(result.stdout);
+    } catch (error) {
+      if (!(installed === null && error instanceof ProcessError && error.kind === 'missing' && isFileOrLink(db))) throw error;
+    }
+  }
+  const result = await runCommand(settings.nodePath, [fileURLToPath(import.meta.url), '--ooda-worker', db], options);
+  return parseJobs(result.stdout);
+}
+
 export async function collectCron(context: RuntimeContext): Promise<number> {
   let output: string;
   let status = 0;
   try {
-    const result = await runCommand(context.settings.openclawBin, ['cron', 'list', '--all', '--json'], {
-      timeoutMs: 20_000, maxBytes: 4 * 1024 * 1024, cwd: context.settings.nodeHome, env: runtimeEnv(context.settings),
-    });
-    if (result.code !== 0) throw new CronError('command_failed');
-    output = renderCron(context.config.node_label, parseJobs(result.stdout));
+    output = renderCron(context.config.node_label, await cronJobs(context));
   } catch (error) {
     const kind = error instanceof CronError ? error.kind : error instanceof ProcessError
       ? error.kind === 'missing' ? 'binary_missing' : error.kind === 'timeout' ? 'timeout' : 'command_failed'
@@ -139,4 +197,13 @@ export async function collectCron(context: RuntimeContext): Promise<number> {
   }
   await writeAtomic(join(context.root, 'textfiles/openclaw_cron_schedule.prom'), output);
   return status;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === '--ooda-worker') {
+  const db = process.argv[3];
+  if (!db) process.exitCode = 64;
+  else {
+    try { process.stdout.write(JSON.stringify({ jobs: readOodaCronJobs(db) })); }
+    catch { process.exitCode = 1; }
+  }
 }

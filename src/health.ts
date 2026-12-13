@@ -1,3 +1,4 @@
+import { detectInstalledRuntime, isFile, isSocket, oodaConfigPath, oodaSocketPath, probeOodaStatus } from './ooda.js';
 import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RuntimeContext } from './config.js';
@@ -113,9 +114,21 @@ export async function probeReadiness(url: string, timeoutMs = 5_000): Promise<bo
   } catch { return false; }
 }
 
+export async function gatewayReadiness(settings: RuntimeContext['settings'], probe = probeReadiness) {
+  const socket = oodaSocketPath(settings);
+  const ooda = 'unix:ooda.sock/status';
+  const openclaw = 'http://127.0.0.1:18789/readyz';
+  const installed = detectInstalledRuntime(settings);
+  if (installed === 'ooda') return { url: ooda, ready: Boolean(await probeOodaStatus(socket)) };
+  if (installed === 'openclaw') return { url: openclaw, ready: await probe(openclaw) };
+  if (await probeOodaStatus(socket)) return { url: ooda, ready: true };
+  const ready = await probe(openclaw);
+  const url = !ready && (isSocket(socket) || isFile(oodaConfigPath(settings))) ? ooda : openclaw;
+  return { url, ready };
+}
+
 export async function collectReadiness(context: RuntimeContext): Promise<number> {
-  const url = 'http://127.0.0.1:18789/readyz';
-  const ready = await probeReadiness(url);
+  const { url, ready } = await gatewayReadiness(context.settings);
   const node = context.config.node_label;
   const content = metric('openclaw_gateway_ready', 'Whether the local OpenClaw gateway readiness endpoint is healthy.',
     ready ? 1 : 0, { node, gateway_ready_url: url })

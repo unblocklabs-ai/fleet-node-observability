@@ -1,5 +1,9 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
+import { parseOodaDurationMs } from '../dist/ooda.js';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -58,4 +62,60 @@ test('actual CLI subprocess runs in node home and missing binary replaces succes
   assert.match(failure, /error_type="binary_missing"/);
   assert.ok(!failure.includes('cron_job_id'));
   assert.ok(!failure.includes('does-not-exist'));
+});
+
+test('OODA every expressions use milliseconds', () => {
+  assert.deepEqual(['1m', '30m', '2h', '30s', '500ms', '1d', '123', '1w', '1.2m', ''].map(parseOodaDurationMs),
+    [60000, 1800000, 7200000, 30000, 500, 86400000, 123, undefined, undefined, undefined]);
+});
+
+test('cron prefers a live OODA socket, and falls back to WAL only for a missing CLI', async t => {
+  const root = mkdtempSync('/tmp/fleet-cron-');
+  mkdirSync(join(root, '.ooda/state'), { recursive: true });
+  const path = join(root, '.ooda/state/ooda.db');
+  const db = new DatabaseSync(path);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE cron_jobs(id, name, enabled, schedule_kind, schedule_expr, timezone, last_run_at, next_run_at, last_status);
+    CREATE TABLE cron_runs(id, job_id, started_at, ended_at, status);
+    INSERT INTO cron_jobs VALUES ('a','A',1,'every','30m','UTC',NULL,9000,NULL),
+      ('b','B',0,'at','tomorrow',NULL,7000,NULL,'skipped'), ('c','C',1,'cron','0 9 * * *','UTC',NULL,NULL,NULL);
+    INSERT INTO cron_runs VALUES (1,'a',1000,1100,'error'),(2,'a',2000,2100,'cancelled'),
+      (3,'a',3000,3100,'failed'),(4,'a',4000,4100,'error'),(5,'a',5000,5250,'timeout'),(6,'a',6000,NULL,'running'),
+      (7,'b',5000,NULL,'running'),(8,'b',6000,6100,'error');`);
+  const wal = readFileSync(path + '-wal');
+  const cli = join(root, 'openclaw');
+  writeFileSync(cli, '#!/bin/sh\necho \'{"jobs":[{"id":"legacy"}]}\'\n', { mode: 0o700 });
+  const settings = { nodeHome: root, nodePath: process.execPath, openclawBin: cli, codexBin: '/missing/codex' };
+  const collect = async (expected = 0) => {
+    assert.equal(await collectCron({ root, settings, config: { node_label: 'bill' } }), expected);
+    return readFileSync(join(root, 'textfiles/openclaw_cron_schedule.prom'), 'utf8');
+  };
+  let live = false;
+  const socket = createServer((req, res) => res.end(JSON.stringify({ ok: live, pid: process.pid })))
+    .listen(join(root, '.ooda/ooda.sock'));
+  await once(socket, 'listening');
+  t.after(() => socket.close());
+  assert.match(await collect(), /cron_job_id="legacy"/);
+  settings.openclawBin = '/missing/openclaw';
+  assert.match(await collect(), /cron_job_id="a"/);
+  settings.openclawBin = cli;
+  for (const [command, kind] of [['exit 1', 'command_failed'], ['echo bad', 'invalid_json'], ['exec sleep 30', 'timeout']]) {
+    writeFileSync(cli, `#!/bin/sh\n${command}\n`);
+    const failure = await collect(1);
+    assert.ok(failure.includes(`error_type="${kind}"`));
+    assert.doesNotMatch(failure, /cron_job_id=/);
+  }
+  live = true;
+  writeFileSync(cli, '#!/bin/sh\nexit 1\n');
+  const output = await collect();
+  assert.match(output, /cron_schedule="every:1800000ms".*cron_status="timeout",cron_running="true"/);
+  assert.match(output, /cron_job_id="b".*cron_schedule="tomorrow".*cron_enabled="false",cron_status="skipped",cron_running="false"/);
+  assert.match(output, /cron_job_id="c".*cron_schedule="0 9 \* \* \*".*cron_status="never"/);
+  for (const [metric, value] of Object.entries({ consecutive_errors: '3', last_duration_seconds: '0.25',
+    next_run_timestamp_seconds: '9.000', last_run_timestamp_seconds: '6.000', running_since_timestamp_seconds: '6.000' })) {
+    const line = output.split('\n').find(s => s.startsWith('openclaw_cron_job_' + metric + '{') && s.includes('cron_job_id="a"'));
+    assert.equal(line.split('} ')[1], value);
+  }
+  assert.deepEqual(readFileSync(path + '-wal'), wal);
 });

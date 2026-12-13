@@ -169,3 +169,38 @@ test('locked SQLite source fails within its busy bound without blocking parent e
   assert.ok(performance.now() - start < 6000);
   assert.match(readFileSync(join(f.context.root, 'textfiles/openclaw_sessions.prom'), 'utf8'), /collector_success\{[^\n]*\} 0/);
 });
+
+test('OODA-only and hybrid WAL sessions preserve distinct starts across migration', async t => {
+  const f = fixture(t);
+  const missing = join(f.root, '.openclaw');
+  assert.throws(() => collectSessionData(missing, f.state, now), /source_missing_or_unbounded/);
+  mkdirSync(join(f.root, '.ooda/state'), { recursive: true });
+  const path = join(f.root, 'live.db');
+  symlinkSync(path, join(f.root, '.ooda/state/ooda.db'));
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE sessions(session_id, session_key, lane, created_at)');
+  const insert = db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)');
+  insert.run('one', 'chat', 'main', now * 1000);
+  insert.run('two', 'chat', 'cron', now * 1000);
+  insert.run('three', 'cron:job', 'main', now * 1000);
+  insert.run('four', 'chat', 'main', 0);
+  const wal = readFileSync(path + '-wal');
+  const first = collectSessionData(missing, f.state, now);
+  assert.deepEqual(first.counts.get(localDay(now)), { all: 3, cron: 2 });
+  assert.equal(first.undated, 1);
+  const ledger = new DatabaseSync(f.state, { readOnly: true });
+  try {
+    const identity = createHash('sha256').update('ooda:session\0one').digest('hex');
+    assert.ok(ledger.prepare('SELECT 1 FROM starts WHERE identity = ?').get(identity));
+  } finally { ledger.close(); }
+  f.insert('one', 'agent:main:chat', now * 1000);
+  const hybrid = collectSessionData(f.openclaw, f.state, now);
+  assert.deepEqual(hybrid.counts.get(localDay(now)), { all: 4, cron: 2 });
+  assert.deepEqual(collectSessionData(missing, f.state, now).counts, hybrid.counts);
+  assert.deepEqual(readFileSync(path + '-wal'), wal);
+  f.context.settings.openclawRoot = join(f.root, 'custom/openclaw');
+  assert.equal(await collectSessions(f.context), 0);
+  insert.run('future', 'chat', 'main', now * 1000 + 30001);
+  assert.throws(() => collectSessionData(missing, f.state, now), /invalid_start_time/);
+});

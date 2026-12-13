@@ -5,11 +5,12 @@ import { fileURLToPath } from 'node:url';
 import type { RuntimeContext } from './config.js';
 import { object, runtimeEnv } from './config.js';
 import { isErrno, labels, metric, readRegular, writeAtomic } from './io.js';
+import { detectInstalledRuntime, oodaConfigPath, oodaSocketPath, probeOodaStatus } from './ooda.js';
 import { runCommand } from './process.js';
 
 type Status = 'ok' | 'missing' | 'unreadable' | 'invalid' | 'changed';
 type Permission = 'Granted' | 'Denied' | 'No matching record' | 'Unreadable' | 'Other recorded value' | 'Conflicting records' | 'Not observed' | 'Changed during observation';
-interface Gateway { pid: number; birth: string; executable: string; script: string | null; packageRoot: string | null; identity: string }
+interface Gateway { oodaVersion?: unknown; pid: number; birth: string; executable: string; script: string | null; packageRoot: string | null; identity: string }
 const services = { fda: 'kTCCServiceSystemPolicyAllFiles', accessibility: 'kTCCServiceAccessibility', screen_recording: 'kTCCServiceScreenCapture' } as const;
 type Permissions = Record<keyof typeof services, Permission>;
 const unknownPermissions = (value: Permission = 'Unreadable'): Permissions => ({ fda: value, accessibility: value, screen_recording: value });
@@ -17,6 +18,13 @@ const version = (value: unknown): string => {
   if (typeof value !== 'string' || !/^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(value) || value.length > 80) throw new Error('Invalid version');
   return value;
 };
+
+export function formatOodaVersion(value: unknown): string {
+  if (typeof value !== 'string' || !/^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/.test(value)) throw new Error('Invalid version');
+  const tagged = value + (value.includes('+') ? '.ooda' : '+ooda');
+  if (tagged.length > 80) throw new Error('Invalid version');
+  return tagged;
+}
 
 /** These three macOS services are system TCC records. Never infer a bundle grant,
  * another Node path, or a live capability from a path record. Read-only/WAL-aware. */
@@ -38,8 +46,10 @@ export function readPermissions(database: string, executable: string): { permiss
   finally { db.close(); }
 }
 
+const validToken = (value: unknown): value is string => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
+
 /** Export stored values only. Missing keys and explicit null are not equivalent. */
-export async function readStoredConfiguration(path: string): Promise<{ tools_profile: string; tools_exec_mode: string; status: Status }> {
+export async function readStoredConfiguration(path: string, runtime: 'openclaw' | 'ooda' = 'openclaw'): Promise<{ tools_profile: string; tools_exec_mode: string; status: Status }> {
   let payload: Record<string, unknown>;
   try { payload = object(JSON.parse(await readRegular(path, 1024 * 1024)) as unknown); }
   catch (error) {
@@ -47,15 +57,20 @@ export async function readStoredConfiguration(path: string): Promise<{ tools_pro
     return { tools_profile: 'Unreadable', tools_exec_mode: 'Unreadable', status: 'unreadable' };
   }
   try {
-    const tools = Object.hasOwn(payload, 'tools') ? object(payload.tools) : {};
     let invalid = false;
     const stored = (p: Record<string, unknown>, key: string): string => {
       if (!Object.hasOwn(p, key)) return 'unset';
       const value = p[key];
       // Bounded low-cardinality configuration tokens, never stringify objects/secrets.
-      if (typeof value !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value)) { invalid = true; return 'Invalid stored value'; }
+      if (!validToken(value)) { invalid = true; return 'Invalid stored value'; }
       return value;
     };
+    if (runtime === 'ooda') {
+      const rt = Object.hasOwn(payload, 'runtime') ? object(payload.runtime) : {};
+      const perms = Object.hasOwn(payload, 'permissions') ? object(payload.permissions) : {};
+      return { tools_profile: stored(rt, 'backend'), tools_exec_mode: stored(perms, 'mode'), status: invalid ? 'invalid' : 'ok' };
+    }
+    const tools = Object.hasOwn(payload, 'tools') ? object(payload.tools) : {};
     const tools_profile = stored(tools, 'profile');
     let tools_exec_mode: string;
     try { tools_exec_mode = stored(Object.hasOwn(tools, 'exec') ? object(tools.exec) : {}, 'mode'); }
@@ -69,10 +84,15 @@ async function discoverGateway(ctx: RuntimeContext): Promise<Gateway> {
     timeoutMs: 5000, maxBytes: 1024 * 1024, env: runtimeEnv(ctx.settings),
   })).stdout;
   // Like the existing readiness contract, the managed Gateway serves loopback :18789.
-  const listeners = await command('/usr/sbin/lsof', ['-nP', '-iTCP:18789', '-sTCP:LISTEN', '-Fp']);
+  const ooda = await probeOodaStatus(oodaSocketPath(ctx.settings));
+  const listeners = ooda ? '' : await command('/usr/sbin/lsof', ['-nP', '-iTCP:18789', '-sTCP:LISTEN', '-Fp']);
   const pids = [...new Set([...listeners.matchAll(/^p(\d+)$/gm)].map(m => Number(m[1])))];
-  if (pids.length !== 1 || !pids[0]) throw new Error('No unique Gateway listener');
-  const pid = pids[0];
+  const pid = ooda?.pid ?? pids[0];
+  if (pids.length > 1 || !pid) throw new Error('No unique Gateway listener');
+  if (ooda) {
+    const uid = (await command('/bin/ps', ['-p', String(pid), '-o', 'uid='])).trim();
+    if (uid !== String(process.getuid!())) throw new Error('Unexpected OODA process owner');
+  }
   const birth = (await command('/bin/ps', ['-p', String(pid), '-o', 'lstart='])).trim();
   const comm = (await command('/bin/ps', ['-p', String(pid), '-o', 'comm='])).trim();
   const argv = (await command('/bin/ps', ['-ww', '-p', String(pid), '-o', 'command='])).trim();
@@ -89,6 +109,14 @@ async function discoverGateway(ctx: RuntimeContext): Promise<Gateway> {
   if (!mappedInode || Number(mappedInode) !== info.ino) throw new Error('Executable replaced since process launch');
   let servingScript: string | null = null;
   let packageRoot: string | null = null;
+  if (ooda) {
+    const boundedPath = (path: unknown) => typeof path === 'string' && isAbsolute(path)
+      && Buffer.byteLength(JSON.stringify(path)) <= 1024 ? path : null;
+    packageRoot = boundedPath(ooda.runtimePath);
+    const config = boundedPath(ooda.configPath);
+    const identity = JSON.stringify([pid, birth, executable, info.dev, info.ino, info.size, info.mtimeMs, 'ooda', packageRoot, config]);
+    return { pid, birth, executable, script: null, packageRoot, identity, oodaVersion: ooda.version };
+  }
   if (script && isAbsolute(script)) {
     try { servingScript = await realpath(script); packageRoot = await servingRoot(servingScript); }
     catch { /* The executable and its permissions remain independently observable. */ }
@@ -123,19 +151,27 @@ export async function collectComparison(ctx: RuntimeContext): Promise<number> {
   let openclawVersion = 'Not observed';
   let nodeVersion = 'Not observed';
   let permissions = unknownPermissions('Not observed');
-  const configuration = await readStoredConfiguration(join(ctx.settings.openclawRoot, 'openclaw.json'));
   try { gateway = await discoverGateway(ctx); gatewayStatus = 'ok'; }
   catch { /* No cached executable or permissions when the Gateway disappears. */ }
+  const installed = detectInstalledRuntime(ctx.settings);
+  const configuration = installed === 'ooda' || (gateway && 'oodaVersion' in gateway)
+    ? await readStoredConfiguration(oodaConfigPath(ctx.settings), 'ooda')
+    : await readStoredConfiguration(join(ctx.settings.openclawRoot, 'openclaw.json'));
   if (gateway) {
     try {
       const result = await runCommand(gateway.executable, ['--version'], { timeoutMs: 5000, maxBytes: 1024, env: runtimeEnv(ctx.settings) });
       nodeVersion = version(result.stdout.trim());
     } catch { gatewayStatus = 'unreadable'; }
     try {
-      if (!gateway.packageRoot) throw new Error('Serving root not observable');
-      const payload = object(JSON.parse(await readRegular(join(gateway.packageRoot, 'package.json'), 1024 * 1024)) as unknown);
-      if (payload.name !== 'openclaw') throw new Error('Serving root is not OpenClaw');
-      openclawVersion = version(payload.version); packageStatus = 'ok';
+      if ('oodaVersion' in gateway) {
+        openclawVersion = formatOodaVersion(gateway.oodaVersion);
+      } else {
+        if (!gateway.packageRoot) throw new Error('Serving root not observable');
+        const payload = object(JSON.parse(await readRegular(join(gateway.packageRoot, 'package.json'), 1024 * 1024)) as unknown);
+        if (payload.name !== 'openclaw') throw new Error('Serving root is not OpenClaw');
+        openclawVersion = version(payload.version);
+      }
+      packageStatus = 'ok';
     }
     catch { packageStatus = 'unreadable'; }
     // A killable child bounds SQLite work; no Python runtime or external sqlite CLI.

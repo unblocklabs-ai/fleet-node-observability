@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, writeFile, readFile, mkdir, copyFile, chmod, rm, realpath } from 'node:fs/promises';
@@ -6,7 +7,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import test from 'node:test';
-import { readPermissions, readStoredConfiguration, collectComparison } from '../dist/comparison.js';
+import { formatOodaVersion, readPermissions, readStoredConfiguration, collectComparison } from '../dist/comparison.js';
 
 async function temporary(t) {
   const root = await mkdtemp(join(tmpdir(), 'fleet-comparison-'));
@@ -103,4 +104,56 @@ test('real Gateway executable changes reset history and replace the atomic snaps
   assert.equal(titled.executable, await realpath(alternate));
   assert.equal(titled.statuses.package, 'unreadable'); // No mapped OpenClaw module in this fixture.
   assert.match(await readFile(join(root, 'textfiles/node_comparison.prom'), 'utf8'), /gateway_node_version="v24\./);
+});
+
+test('OODA marks build metadata without changing prerelease identifiers', () => {
+  assert.equal(formatOodaVersion('1.2.3-beta'), '1.2.3-beta+ooda');
+  assert.equal(formatOodaVersion('1.2.3-beta+build'), '1.2.3-beta+build.ooda');
+});
+
+test('stored OODA configuration exports only bounded backend and permission tokens', async t => {
+  const path = join(await temporary(t), 'ooda.json');
+  const read = () => readStoredConfiguration(path, 'ooda');
+  assert.deepEqual(await read(), { tools_profile: 'unset', tools_exec_mode: 'unset', status: 'missing' });
+  await writeFile(path, '{');
+  assert.equal((await read()).status, 'unreadable');
+  await writeFile(path, JSON.stringify({ runtime: { backend: 'a'.repeat(33) }, permissions: { mode: '/private/path' } }));
+  assert.deepEqual(await read(), { tools_profile: 'Invalid stored value', tools_exec_mode: 'Invalid stored value', status: 'invalid' });
+  await writeFile(path, JSON.stringify({ runtime: { backend: 'pi' }, permissions: {} }));
+  assert.deepEqual(await read(), { tools_profile: 'pi', tools_exec_mode: 'unset', status: 'ok' });
+});
+
+test('OODA comparison observes live Node mapping and rejects invalid versions', { skip: process.platform !== 'darwin' }, async t => {
+  const root = await mkdtemp('/tmp/fleet-comparison-');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.ooda'));
+  const settings = { nodeHome: root, nodePath: process.execPath, openclawRoot: root, openclawBin: '/missing/openclaw', codexBin: '/missing/codex' };
+  const status = { ok: true, pid: process.pid, version: '1.2.3-beta', runtimePath: join(root, 'runtime'), configPath: join(root, '.ooda/ooda.json') };
+  await writeFile(status.configPath, JSON.stringify({ runtime: { backend: 'pi' }, permissions: { mode: 'autonomous' } }));
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/status');
+    res.end(JSON.stringify(status));
+  }).listen(join(root, '.ooda/ooda.sock'));
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const collect = async () => {
+    await collectComparison({ root, settings, config: { node_label: 'bill' } });
+    return readFile(join(root, 'textfiles/node_comparison.prom'), 'utf8');
+  };
+  const output = await collect();
+  assert.match(output, /openclaw_version="1\.2\.3-beta\+ooda"/);
+  assert.match(output, /gateway_node_version="v24\./);
+  assert.match(output, /tools_profile="pi",tools_exec_mode="autonomous"/);
+  assert.match(output, /gateway_status="ok",package_status="ok",configuration_status="ok",permissions_status="(ok|unreadable)"/);
+  assert.ok(!output.includes(root));
+  const state = JSON.parse(await readFile(join(root, 'state/comparison.json'), 'utf8'));
+  assert.equal(state.executable, await realpath(process.execPath));
+  status.version = '1.2.3+build';
+  status.runtimePath = status.configPath = '/' + 'x'.repeat(8192);
+  assert.match(await collect(), /openclaw_version="1\.2\.3\+build\.ooda"/);
+  assert.ok((await readFile(join(root, 'state/comparison.json'))).length < 8192);
+  status.version = 'invalid release';
+  assert.match(await collect(), /package_status="unreadable"/);
+  status.ok = false;
+  assert.match(await collect(), /gateway_status="missing"/);
 });

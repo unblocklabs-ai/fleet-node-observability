@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/fleet-node",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Standalone macOS fleet node telemetry agent",
   "repository": {
     "type": "git",
@@ -8,15 +8,34 @@
   },
   "license": "MIT",
   "type": "module",
-  "os": ["darwin"],
-  "cpu": ["arm64", "x64"],
-  "bin": { "fleet-node": "dist/cli.js" },
-  "files": ["dist/*.js", "README.md", "LICENSE", "docs/migration.md", "docs/sessions-contract.md", "docs/evidence-contract.md"],
-  "engines": { "node": ">=24.18.0 <25" },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "bin": {
+    "fleet-node": "dist/cli.js"
+  },
+  "files": [
+    "dist/*.js",
+    "README.md",
+    "LICENSE",
+    "docs/migration.md",
+    "docs/sessions-contract.md",
+    "docs/evidence-contract.md"
+  ],
+  "engines": {
+    "node": ">=24.18.0 <25"
+  },
   "scripts": {
     "build": "tsc",
     "test": "npm run build && node --test tests/*.test.mjs",
     "prepack": "npm run build"
   },
-  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.0" }
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
 }

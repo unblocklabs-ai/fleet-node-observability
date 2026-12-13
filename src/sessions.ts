@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { RuntimeContext } from './config.js';
 import { runtimeEnv } from './config.js';
-import { ensurePrivateDir, labels, metric, writeAtomic } from './io.js';
+import { oodaDbPath } from './ooda.js';
+import { ensurePrivateDir, isErrno, labels, metric, writeAtomic } from './io.js';
 import { runCommand } from './process.js';
 
 const MAX_AGENTS = 32;
@@ -61,7 +62,10 @@ function bucketFor(day: string, grain: Grain): string {
 
 function sourcePaths(root: string): string[] {
   const paths: string[] = [];
-  for (const entry of readdirSync(join(root, 'agents'), { withFileTypes: true })) {
+  let entries;
+  try { entries = readdirSync(join(root, 'agents'), { withFileTypes: true }); }
+  catch (error) { if (isErrno(error, 'ENOENT')) return []; throw error; }
+  for (const entry of entries) {
     if (!entry.isDirectory()) {
       if (!entry.isSymbolicLink()) continue;
       try { if (!statSync(join(root, 'agents', entry.name)).isDirectory()) continue; }
@@ -79,23 +83,30 @@ function sourcePaths(root: string): string[] {
     if (!/^[A-Za-z0-9_-]{1,80}$/.test(entry.name)) throw new Error('invalid_agent');
     paths.push(path);
   }
-  if (!paths.length || paths.length > MAX_AGENTS) throw new Error('source_missing_or_unbounded');
+  if (paths.length > MAX_AGENTS) throw new Error('source_missing_or_unbounded');
   return paths.sort();
 }
 
 /** This synchronous work runs only in a separately killable collector subprocess. */
-export function collectSessionData(root: string, state: string, now: number): Snapshot {
+export function collectSessionData(root: string, state: string, now: number, oodaDb = oodaDbPath({ nodeHome: dirname(root) })): Snapshot {
   const today = localDay(now);
   const records = new Map<string, { day: string; cron: number }>();
   let undated = 0;
   let sourceRows = 0;
-  for (const path of sourcePaths(root)) {
-    const agent = path.split('/').at(-3);
+  const paths = sourcePaths(root);
+  const source = lstatSync(oodaDb, { throwIfNoEntry: false });
+  if (source?.isFile() || source?.isSymbolicLink()) paths.push(oodaDb);
+  if (!paths.length) throw new Error('source_missing_or_unbounded');
+  for (const path of paths) {
+    const ooda = path === oodaDb;
+    const agent = ooda ? 'ooda:session' : path.split('/').at(-3);
     if (!agent) throw new Error('invalid_agent');
     const db = new DatabaseSync(realpathSync(path), { readOnly: true, timeout: 2000 });
     try {
       // readOnly honors live WAL. immutable mode and DB-only copies would silently miss it.
-      const rows = db.prepare(`SELECT w.session_id, w.session_key, w.started_at,
+      const rows = db.prepare(ooda
+        ? 'SELECT session_id, session_key, lane, created_at AS started_at FROM sessions LIMIT ?'
+        : `SELECT w.session_id, w.session_key, w.started_at,
         CASE WHEN json_extract(n.entry_json, '$.sessionId') = w.session_id
           AND json_type(n.entry_json, '$.sessionStartedAt') IN ('integer', 'real')
           THEN json_extract(n.entry_json, '$.sessionStartedAt') END AS lifecycle_start
@@ -110,7 +121,9 @@ export function collectSessionData(root: string, state: string, now: number): Sn
         if (started > now * 1000 + 30_000) throw new Error('invalid_start_time');
         const day = localDay(started / 1000);
         if (day > today) continue;
-        const cron = typeof row.session_key === 'string' && /^agent:[^:]+:cron:[^:]+(?:$|:)/.test(row.session_key);
+        const cron = ooda
+          ? row.lane === 'cron' || (typeof row.session_key === 'string' && row.session_key.startsWith('cron:'))
+          : typeof row.session_key === 'string' && /^agent:[^:]+:cron:[^:]+(?:$|:)/.test(row.session_key);
         const identity = createHash('sha256').update(`${agent}\0${row.session_id}`).digest('hex');
         records.set(identity, { day, cron: Number(cron) });
       }
@@ -201,7 +214,7 @@ export async function collectSessions(context: RuntimeContext): Promise<number> 
   let output: string;
   try {
     const result = await runCommand(context.settings.nodePath, [fileURLToPath(import.meta.url), '--worker',
-      context.config.node_label, context.settings.openclawRoot, state, String(now)], {
+      context.config.node_label, context.settings.openclawRoot, state, String(now), oodaDbPath(context.settings)], {
       timeoutMs: 30_000, maxBytes: 2 * 1024 * 1024, cwd: context.settings.nodeHome, env: runtimeEnv(context.settings),
     });
     if (result.code !== 0 || !result.stdout.startsWith('# HELP openclaw_sessions_collected_at_seconds ')) throw new Error('session_collection_failed');
@@ -216,10 +229,10 @@ export async function collectSessions(context: RuntimeContext): Promise<number> 
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2] === '--worker') {
   process.umask(0o077);
-  const [node, root, state, clock] = process.argv.slice(3);
+  const [node, root, state, clock, oodaDb] = process.argv.slice(3);
   if (!node || !root || !state || !finitePositive(Number(clock))) process.exitCode = 1;
   else {
-    try { process.stdout.write(renderSessionSnapshot(node, collectSessionData(root, state, Number(clock)), Number(clock))); }
+    try { process.stdout.write(renderSessionSnapshot(node, collectSessionData(root, state, Number(clock), oodaDb), Number(clock))); }
     catch { process.exitCode = 1; }
   }
 }
