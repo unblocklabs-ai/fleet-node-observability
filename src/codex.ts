@@ -5,6 +5,8 @@ import type { RuntimeContext } from './config.js';
 import { runtimeEnv } from './config.js';
 import { labels, metric, writeAtomic } from './io.js';
 import { ProcessError, withCommand } from './process.js';
+import { collectLocalCodexSessions, renderLocalCodexUsage } from './codex-sessions.js';
+import type { LocalCodexBucket } from './codex-sessions.js';
 
 type ObjectValue = Record<string, unknown>;
 type Window = Partial<Record<'used_percent' | 'remaining_percent' | 'window_minutes' | 'resets_at_seconds', number>>;
@@ -133,7 +135,13 @@ export async function fetchCodexUsage(context: RuntimeContext, timeoutMs = 10_00
   }
 }
 
-export function renderCodex(node: string, now: number, snapshot: Snapshot | null, errorType = 'none'): string {
+export function renderCodex(
+  node: string,
+  now: number,
+  snapshot: Snapshot | null,
+  errorType = 'none',
+  localSessions: readonly LocalCodexBucket[] = [],
+): string {
   const identity = { node, profile: 'default', account_domain: snapshot?.accountDomain ?? 'unknown', plan_type: snapshot?.planType ?? 'unknown', source: 'app_server' };
   let result = metric('codex_collector_success', 'Whether the latest Codex usage collection attempt succeeded.', snapshot ? 1 : 0, { ...identity, error_type: errorType })
     + metric('codex_usage_collected_at_seconds', 'Unix timestamp when Codex usage was collected.', now, identity);
@@ -143,6 +151,7 @@ export function renderCodex(node: string, now: number, snapshot: Snapshot | null
     }
     for (const [key, value] of Object.entries(snapshot.credits)) result += `codex_credits_${key}${labels(identity)} ${value}\n`;
   }
+  result += renderLocalCodexUsage(node, localSessions);
   return result;
 }
 
@@ -152,7 +161,10 @@ export async function collectCodex(context: RuntimeContext): Promise<number> {
   let errorType = 'none';
   try { snapshot = await fetchCodexUsage(context); }
   catch (error) { errorType = error instanceof CodexError ? error.errorType : 'app_server_connection_failed'; }
+  let localSessions: LocalCodexBucket[] = [];
+  try { localSessions = await collectLocalCodexSessions(context); }
+  catch { localSessions = []; }
   await writeAtomic(join(context.root, 'textfiles', 'codex_usage.prom'),
-    renderCodex(context.config.node_label, Math.floor(Date.now() / 1000), snapshot, errorType), 0o644);
+    renderCodex(context.config.node_label, Math.floor(Date.now() / 1000), snapshot, errorType, localSessions), 0o644);
   return 0;
 }

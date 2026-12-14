@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, chmod, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -122,5 +122,62 @@ test('unavailable or non-finite usage is not fabricated as zero', () => {
 test('oversized app-server output is bounded and its processes are cleaned', async t => {
   const ctx = await fixture(t, 'flood');
   await assert.rejects(fetchCodexUsage(ctx, 3000), error => error.errorType === 'app_server_invalid_response');
+  await assertProcessesGone(ctx.root);
+});
+
+test('collectCodex emits monotonic local Codex session token counters with routing and rotation preservation', async t => {
+  const ctx = await fixture(t, 'success');
+  const codexHomeSessions = join(ctx.settings.openclawRoot, 'agents', 'main', 'agent', 'codex-home', 'sessions', '2026', '12', '14');
+  const cliSessions = join(ctx.settings.nodeHome, '.codex', 'sessions');
+  await mkdir(codexHomeSessions, { recursive: true });
+  await mkdir(cliSessions, { recursive: true });
+
+  await writeFile(join(ctx.settings.openclawRoot, 'openclaw.json'), JSON.stringify({
+    agents: { defaults: { model: { primary: 'openai/gpt-6.3-astra' } } },
+    models: { providers: { openai: {} } },
+  }));
+  await writeFile(join(ctx.settings.nodeHome, '.codex', 'config.toml'), 'model = "gpt-6.2-sol"\nbase_url = "https://codex.unblocklabs.ai/backend-api/codex"\n');
+
+  const ocFile = join(codexHomeSessions, 'session-1.jsonl');
+  await writeFile(ocFile, [
+    JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.3-astra' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 50, reasoning_output_tokens: 10 } } } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 5000, cached_input_tokens: 4500, output_tokens: 120, reasoning_output_tokens: 25 } } } }),
+  ].join('\n') + '\n');
+
+  const cliFile = join(cliSessions, 'cli-1.jsonl');
+  await writeFile(cliFile, [
+    JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.2-sol' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 80, reasoning_output_tokens: 0 } } } }),
+  ].join('\n') + '\n');
+
+  await collectCodex(ctx);
+  let metrics = await readFile(join(ctx.root, 'textfiles/codex_usage.prom'), 'utf8');
+  assert.match(metrics, /codex_local_tokens_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="direct",token_type="uncached_input"\} 500/);
+  assert.match(metrics, /codex_local_tokens_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="direct",token_type="cached_input"\} 4500/);
+  assert.match(metrics, /codex_local_tokens_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="direct",token_type="output"\} 120/);
+  assert.match(metrics, /codex_local_tokens_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="direct",token_type="reasoning"\} 25/);
+  assert.match(metrics, /codex_local_sessions_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="direct"\} 1/);
+  assert.match(metrics, /codex_local_turns_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="direct"\} 2/);
+  assert.match(metrics, /codex_local_tokens_total\{node="bill",source="codex_cli",model="gpt-6\.2-sol",routing="codex_lb",token_type="uncached_input"\} 1000/);
+
+  // Simulate node migrating openclaw to codex-lb and rotating away session-1.jsonl:
+  // Historical direct counters must stay intact and monotonic.
+  await writeFile(join(ctx.settings.openclawRoot, 'openclaw.json'), JSON.stringify({
+    agents: { defaults: { model: { primary: 'openai/gpt-6.3-astra' } } },
+    models: { providers: { openai: { baseUrl: 'https://codex.unblocklabs.ai/v1' } } },
+  }));
+  await rm(ocFile);
+  await writeFile(join(codexHomeSessions, 'session-2.jsonl'), [
+    JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.3-astra' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 20, reasoning_output_tokens: 0 } } } }),
+  ].join('\n') + '\n');
+
+  await collectCodex(ctx);
+  metrics = await readFile(join(ctx.root, 'textfiles/codex_usage.prom'), 'utf8');
+  assert.match(metrics, /codex_local_tokens_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="direct",token_type="cached_input"\} 4500/);
+  assert.match(metrics, /codex_local_tokens_total\{node="bill",source="openclaw_codex_home",model="gpt-6\.3-astra",routing="codex_lb",token_type="uncached_input"\} 200/);
+  // # HELP and # TYPE must appear only once per metric family for valid Prometheus exposition.
+  assert.equal((metrics.match(/^# TYPE codex_local_tokens_total counter$/gm) ?? []).length, 1);
   await assertProcessesGone(ctx.root);
 });
